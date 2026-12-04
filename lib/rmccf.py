@@ -150,13 +150,14 @@ class Worker(QThread):
                     e, mu = read_dat(file)
                 else:
                     e, mu = read_9809_xafs(file)
-            ut  = xanes_analysis(e, mu, self.eref, en=30, ep=50, return_fit=False, flatten=False, return_norm=True)
+            ut  = xanes_analysis(e, mu, self.eref, en=30, ep=50, return_fit=False, flatten=True, return_norm=True)
             ref.append(np.interp(self.energy, e, ut))
         ref = np.array(ref)
-        self.read_ref()
         mu_lcf = (nnls(ref[:, self.edge].T, self.exper)[0] @ ref[:, self.edge])
         print('lcf', nnls(ref[:, self.edge].T, self.exper)[0])
         print('rf', np.sum((mu_lcf - self.exper) ** 2) / np.sum(self.exper ** 2))
+
+        self.read_ref()
         return True
 
     def read_ref(self):
@@ -186,7 +187,7 @@ class Worker(QThread):
                 self.energy = self.energy[np.append(self.pre_i, np.where(self.energy > (self.eref - 30))[0])]
                 self.emin, self.emax = self.energy[self.energy <= (self.eref - 30)][-1], self.energy[self.energy >= (self.eref + 50)][0]
                 self.energy_divide()
-            ut, amp, pre = xanes_analysis(e, mu, self.eref, en=30, ep=50, return_fit=True, flatten=False, return_norm=True)
+            ut, amp, pre = xanes_analysis(e, mu, self.eref, en=30, ep=50, return_fit=True, flatten=True, return_norm=True)
             ref.append(np.interp(self.energy, e, ut+pre/amp))
         self.ref0 = np.array(ref)
         self.ref = self.ref0[:, self.efit]

@@ -208,7 +208,7 @@ class Intro(QDialog):
             self,
             'select file...',
             filter='*.dat',
-            directory=os.path.dirname(self.selected_file),
+            dir=os.path.dirname(self.selected_file),
         )[0]
         if file_path:
             self.file_edit.setText(file_path)
@@ -589,7 +589,7 @@ class MainWindow(QMainWindow):
         self.thread.sig_warning.connect(self.warning_window)
         self.thread.sig_statusbar.connect(self.show_massage)
         self.thread.sig_change_tau.connect(self.tau_change_a)
-        # self.thread.sig_autoend.connect(self.end)
+        self.thread.sig_autoend.connect(self.end)
         self.thread.sig_flush.connect(self.updatePlot)
 
         # initialize GUI with RMC setting
@@ -598,7 +598,7 @@ class MainWindow(QMainWindow):
         self.tau_change_a(self.thread.tau)
         self.endButton.setEnabled(False)
         self.tauDBox.setSingleStep(0.1)
-        self.line[0].setData(x=self.thread.energy, y=-np.log(self.thread.exper0))
+        self.line[0].setData(x=self.thread.energy, y=self.thread.exper0)
         self.eminLine.setValue(self.thread.emin)
         self.emaxLine.setValue(self.thread.emax)
         for i in np.arange(self.stdLabel.size):
@@ -657,7 +657,7 @@ class MainWindow(QMainWindow):
             self,
             'select file...',
             filter='*_ratio*.dat, *_fitting*.dat',
-            directory=self.thread.folder,
+            dir=self.thread.folder,
         )[0]
         if file_path:
             self.thread.folder = os.path.dirname(file_path)
@@ -670,6 +670,8 @@ class MainWindow(QMainWindow):
             self.thread.fname = fname.split(dtype)[0]
             self.thread.suffix = fname.split(dtype)[1]
             self.thread.load()
+            self.line[0].setData(x=self.thread.energy, y=self.thread.exper0)
+            self.reload()
             if not self.thread.std.size == self.stdLineCount:
                 self.ref_num_change()
             self.thread.init(ratio_reset=False)
@@ -758,7 +760,7 @@ class MainWindow(QMainWindow):
         self.R2BLine.setText(f'{self.thread.ac_rate:.4f}')
         if self.thread.plot_flag:
             xsize = self.line[1].xData.size
-            _fit = -np.log(self.thread.fit)
+            _fit = self.thread.fit#-np.log(self.thread.fit)
             if self.thread.edge.size == _fit.size:
                 self.line[1].setData(x=self.thread.energy[self.thread.edge], y=_fit)
             else:
@@ -1064,10 +1066,9 @@ class MainWindow(QMainWindow):
                 return
             # self.plot.setXRange(self.thread.energy[ei[0]], self.thread.energy[ei[-1]], padding=0.1)
             if self.thread.flag:
-                self.thread.edge_temp = ei
                 self.thread.edge_change_flag = True
             else:
-                self.thread.edge = ei
+                self.thread.energy_divide()
                 self.thread.init(ratio_reset=False)
 
     def warning_window(self, massage):
@@ -1217,61 +1218,6 @@ class MainWindow(QMainWindow):
         plt.legend()
 
         ratio_norm = self.thread.ratio / ratio_sum
-        # for j in range(std.size):
-        #     plt.subplot(2, 3, 4 + std[j])
-        #     com = (np.round(ratio_sum_stat[ratio_sum_stat > 0]*20) +
-        #            np.round(ratio_norm[:, j][ratio_sum_stat > 0]*20) * 1j) / 20
-        #     com_u, com_c = np.unique(com, return_counts=True)
-        #
-        #     finite = np.isfinite(com_u)
-        #     com_u = com_u[finite]
-        #     com_c = com_c[finite]
-        #     x, xi = np.unique(com_u.real, return_inverse=True)
-        #     y, yi = np.unique(com_u.imag, return_inverse=True)
-        #     x = np.repeat(x, 2) if x.size == 1 else x
-        #     y = np.repeat(y, 2) if y.size == 1 else y
-        #     z = np.zeros((y.size, x.size))
-        #     for i in range(com_c.size):
-        #         z[yi[i]][xi[i]] += com_c[i]
-        #     xx, yy = np.meshgrid(x, y)
-        #     ax = plt.contourf(xx, yy, z, cmap=plt.get_cmap('rainbow', 256))
-        #     plt.colorbar(ax)#, orientation='horizontal')
-        #     plt.xlabel('sum of ratio')
-        #     plt.ylabel('$ratio_{norm}$[%s]'%ref_name[std[j]])
-
-        # plt.subplot(235)
-        # count_ratio = np.array([(height * count.sum(axis=0))[np.where((0 < u) & (u < 0.5))[0]].sum(),
-        #                         (height * count.sum(axis=0))[np.where((u > 0.5) & (u < 10))[0]].sum()])
-        # tm_ratio = np.where(ratio_sum_stat == 0)[0].size
-        # ratio = np.array([(height * count * u)[:, np.where((0 < u) & (u < 0.5))[0]].sum(axis=1),
-        #                   (height * count * u)[:, np.where((u > 0.5) & (u < 10))[0]].sum(axis=1)
-        #                   ])
-        # ratio[count_ratio>0] = ratio[count_ratio>0] / count_ratio.reshape(*count_ratio.shape, 1)[count_ratio>0]
-        # print(count_ratio, tm_ratio, ratio)
-        # count_ratio = count_ratio / count_ratio.sum()
-        # tm_ratio = tm_ratio / (ratio_sum_stat.size - tm_ratio)
-        # fit_group = (np.exp((ratio.reshape(*ratio.shape, 1) * ref.reshape(1, *ref.shape)).sum(1)) * count_ratio.reshape(
-        #     *count_ratio.shape, 1))
-        # fit_group = fit_group.clip(0, None)
-        # fit = np.log(1 / fit_group.sum(0))
-        # poly_pre = np.polyfit(self.thread.energy[self.thread.energy < (self.thread.eref - 20)], fit[self.thread.energy < (self.thread.eref - 20)], 1)
-        # #fit = fit - self.thread.energy * poly_pre[0] - poly_pre[1]
-        # #ei = np.where((self.thread.energy > self.thread.emin) & (self.thread.energy < self.thread.emax))[0]
-        # plt.plot(self.thread.energy, self.thread.exper0, c='k', label='Experimental')
-        # # plt.plot(energy, fit, c='g', label='construct')
-        # for i in range(count_ratio.size):
-        #     if count_ratio[i] > 0:
-        #         poly_pre = np.polyfit(self.thread.energy[self.thread.energy < (self.thread.eref - 20)], np.log(1 / fit_group[i])[self.thread.energy < (self.thread.eref - 20)], 1)
-        #         plt.plot(self.thread.energy, (np.log(1 / fit_group[i]) - self.thread.energy * poly_pre[0] - poly_pre[1]), label=f'group{i}')
-        #     else:
-        #         plt.plot(self.thread.energy, np.zeros_like(self.thread.energy), label=f'group{i}')
-        # recover = np.log(1 / (self.thread.exper0 * (1 + tm_ratio) - tm_ratio))
-        # plt.plot(self.thread.energy, recover, c='r', label='Recover')
-        # np.savetxt(self.thread.file.split('.dat')[0] + r'_recover.dat', np.vstack((self.thread.energy, recover)).T, fmt='%.3f', header='')
-        # # plt.ylim(recover.min(), recover.max())
-        # plt.xlabel('Energy(eV)')
-        # plt.ylabel(r'μt')
-        # plt.legend()
 
         # contourf ratioA:ratioB:count
         ratio_contour_dim = 3

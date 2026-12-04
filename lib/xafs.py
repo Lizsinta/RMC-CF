@@ -1,7 +1,7 @@
 import numpy as np
 from math import log, sin, pi
 
-def read_9809_xafs(file, factor=1):
+def read_9809_xafs(file):
     energy = np.array([])
     ut = np.array([])
     with open(file, 'r') as fi:
@@ -14,6 +14,8 @@ def read_9809_xafs(file, factor=1):
         while True:
             lines = fi.readline()
             if not lines.find('Offset') == -1:
+                bg0 = float(lines.split()[3])
+                bg1 = float(lines.split()[4])
                 break
         while True:
             lines = fi.readline()
@@ -21,7 +23,7 @@ def read_9809_xafs(file, factor=1):
                 break
             temp = lines.split()
             energy = np.append(energy, brag / sin(float(temp[1]) / 180 * pi))
-            ut = np.append(ut, log(float(temp[3])*factor / float(temp[4])))
+            ut = np.append(ut, log(int((float(temp[3])) - bg0) / int((float(temp[4]) - bg1))))
     return energy, ut
 
 def read_dat(file):
@@ -38,33 +40,27 @@ def read_dat(file):
             mu.append(float(temp[1]))
     return np.asarray(e), np.asarray(mu)
 
-def xanes_analysis(energy, ut, eref=-1.0, en=20, ep=30, return_fit=False, return_norm=True):
+def xanes_analysis(energy, ut, eref=-1.0, en=20, ep=30, return_fit=False, flatten=False, return_norm=True):
     pre_i = np.where(energy < (eref - 30))[0]
-    post_i = np.where(energy > (eref + 100))[0]
+    post_i = np.where(energy > (eref + 150))[0]
     edge_i = np.where((energy > (eref - en)) & (energy < (eref + ep)))[0]
     e0_i = np.where((energy - eref) > 0)[0][0]
     poly_deg = 1
 
-    plm_pre = victoreen_svd(energy[pre_i], ut[pre_i])
-    # plt.plot(energy, ut)
-    # plt.plot(energy, energy ** (-3) * plm_pre[0] + energy ** (-4) * plm_pre[1])
+    plm_pre = polyfit_svd(energy[pre_i], ut[pre_i], 1)
 
-    norm = ut - energy ** (-3) * plm_pre[0] - energy ** (-4) * plm_pre[1]
+    norm = ut - energy * plm_pre[1] - plm_pre[0]
     plm_post = polyfit_svd(energy[post_i]-eref, norm[post_i], poly_deg)
-    # plt.plot(energy, norm)
-    # plt.plot(energy, plm_post[0] + (energy-eref) * plm_post[1] + (0 if poly_deg == 1 else (energy-eref) ** 2 * plm_post[2]))
-    # plt.show()
 
     for i in range(2):
-        half_height = (plm_post[0] + (energy[e0_i]-eref) * plm_post[1] + (0 if poly_deg == 1 else (energy[e0_i]-eref) ** 2 * plm_post[2])) * 0.6
+        half_height = (plm_post[0] + (energy[e0_i]-eref) * plm_post[1] + (0 if poly_deg == 1 else (energy[e0_i]-eref) ** 2 * plm_post[2])) * 0.4
         e0_i = np.argmin(np.abs(norm[edge_i] - half_height)) + int(edge_i[0])
     amp = plm_post[0] + (energy[e0_i]-eref) * plm_post[1] + (0 if poly_deg == 1 else (energy[e0_i]-eref) ** 2 * plm_post[2])
 
-    if return_fit:
+    if flatten:
         norm[e0_i:] -= ((energy[e0_i:]-eref) * plm_post[1] + (0 if poly_deg == 1 else (energy[e0_i:]-eref) ** 2 * plm_post[2]))
-        #plt.plot(energy, norm)
-        #plt.show()
-        return norm / (amp if return_norm else 1)
+    if return_fit:
+        return norm / (amp if return_norm else 1), amp, energy * plm_pre[1] + plm_pre[0]
     else:
         return norm / (amp if return_norm else 1)
     
@@ -77,11 +73,11 @@ def xanes_analysis_2d(energy, ut, eref=-1.0, en=20, ep=30, return_norm=False):
     poly_pre = victoreen_svd(energy[epre], ut[:, epre].T)
 
     norm = ut - (energy ** (-3))[None, :] * poly_pre[0][:, None] - (
-            energy ** (-4))[None, :] * poly_pre[1][:, None]
+            energy ** (-4))[None, :] * poly_pre[1][:, None] - np.ones_like(energy)[None, :] * poly_pre[2][:, None]
     poly_post = polyfit_svd(energy[epost] - eref, norm[:, epost].T, post_deg)
     e0_i = np.zeros(norm.shape[0], dtype=int) + np.where(energy > eref)[0][0]
     half_height = (poly_post[0] + (energy[e0_i] - eref) * poly_post[1] +
-                   + (0 if poly_post.shape[0] == 2 else (energy[e0_i] - eref) ** 2 * poly_post[2])) * 0.6
+                   + (0 if poly_post.shape[0] == 2 else (energy[e0_i] - eref) ** 2 * poly_post[2])) * 0.4
     e0_i = np.argmin(np.abs(norm[:, edge] - half_height[:, None]), axis=1) + int(edge[0])
     amp = (poly_post[0] + (energy[e0_i] - eref) * poly_post[1]
                 + (0 if poly_post.shape[0] == 2 else (energy[e0_i] - eref) ** 2 * poly_post[2]))
@@ -93,7 +89,7 @@ def xanes_analysis_2d(energy, ut, eref=-1.0, en=20, ep=30, return_norm=False):
     return norm / (amp[:, None] if return_norm else 1)
 
 def victoreen(e_in, mu_in):
-    matr = np.vstack([e_in ** (-3), e_in ** (-4)]).T
+    matr = np.vstack([e_in ** (-3), e_in ** (-4), np.ones_like(e_in)]).T
     mtm = matr.T @ matr
     mty = matr.T @ mu_in
     return np.linalg.solve(mtm, mty)

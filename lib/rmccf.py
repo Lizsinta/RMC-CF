@@ -2,13 +2,14 @@ import os
 import numpy as np
 from PySide6.QtCore import QThread, Signal
 from math import exp as mexp
-from time import perf_counter as timer, strftime, localtime
+from time import perf_counter as timer
 from time import time
 
 from scipy.optimize import nnls
-from random import randrange
+from random import uniform
 
-from lib.xafs import xanes_analysis, read_9809_xafs, read_dat, add_gaussian_noise
+from lib.xafs import xanes_analysis, read_9809_xafs, read_dat, add_gaussian_noise, victoreen_svd, polyfit_svd
+
 
 def metropolis(r_0, r, tau=0.0):
     if r_0 > r:
@@ -17,8 +18,8 @@ def metropolis(r_0, r, tau=0.0):
         if tau == 0:
             return False
         met = mexp(-(r - r_0) / tau)
-        judge = randrange(0, 100)
-        if (judge / 100) < met:
+        judge = uniform(0, 1)
+        if judge < met:
             return True
         else:
             return False
@@ -29,6 +30,7 @@ class Worker(QThread):
 
     sig_change_tau = Signal(float)
     sig_flush = Signal(int)#, int, float)
+    sig_autoend = Signal(int)
     def __init__(self, parent=None, file='', element='', ratio_axis=np.array([]), ratio_plane=np.array([]), snr=50):
         super(Worker, self).__init__(parent)
         self.folder = os.path.dirname(file)
@@ -41,7 +43,7 @@ class Worker(QThread):
         self.file = ''
         self.suffix = ''
         self.element = element
-        self.species = ['Cu', 'Cu2O', 'CuO']#np.array(['Fe', 'FeO', 'Fe2O3a'])
+        self.species = ['Cu', 'Cu2O', 'CuO']
         self.eref = 8979
         self.e0_ref_i = -1
         self.plot_flag = False
@@ -49,6 +51,9 @@ class Worker(QThread):
         # energy related
         self.energy = np.array([])
         self.edge = np.array([])
+        self.epre = np.array([])
+        self.pre_i = np.array([])
+        self.efit = np.array([])
         self.emin = -1
         self.emax = -1
         self.edge_temp = np.array([])
@@ -78,15 +83,19 @@ class Worker(QThread):
         self.nblock = 100
         self.std = np.arange(3, dtype=int)
         self.step_size = int(self.nblock / 10)
-        self.ratio = np.zeros((self.nblock, self.std.size))#(1 / self.std_amount) # np.random.rand(self.nblock, self.std.size).clip(1e-6, 1)/self.std.size#
+        self.ratio0 = np.zeros((self.nblock, self.std.size))
+        self.ratio = np.zeros((self.nblock, self.std.size))
         self.ratio_best = self.ratio.copy()
         self.i1_limit = mexp(-6)
         mvRange, mvReso = 0.01, 0.01
         self.mvRange = int(mvRange / mvReso)
         self.mvReso = int(1 / mvReso)
+        self.ratio_log = np.array([])
+        self.ac_log = []
+        self.para_log = []
 
         # metropolis related
-        self.tau = 1e-12 * 10 ** np.log10(self.nblock)
+        self.tau = 1e-16 * 10 ** np.log10(self.nblock)
         self.r_factor = -1
         self.r_factor_best = -1
         self.r_factor_seq = []
@@ -124,10 +133,12 @@ class Worker(QThread):
         self.std = np.arange(len(self.species))
 
         self.edge = np.where((self.energy < (self.eref + 50)) & (self.energy > (self.eref - 30)))[0]
+        self.pre_i = np.where(self.energy < (self.eref - 30))[0]
+        self.efit = np.where(self.energy < (self.eref + 50))[0]
+        self.epre = self.energy[self.pre_i]
         self.emin, self.emax = self.energy[self.edge[0]], self.energy[self.edge[-1]]
 
-        mu = xanes_analysis(self.energy, mu, self.eref, en=30, ep=50, return_fit=True, return_norm=False)
-        self.exper0 = np.exp(-mu)
+        self.exper0 = xanes_analysis(self.energy, mu, self.eref, en=30, ep=50, return_fit=False, flatten=True, return_norm=False)
         self.exper = self.exper0[self.edge]
 
         # std. background removal
@@ -139,10 +150,13 @@ class Worker(QThread):
                     e, mu = read_dat(file)
                 else:
                     e, mu = read_9809_xafs(file)
-            ut = xanes_analysis(e, mu, self.eref, en=30, ep=50, return_fit=True)
+            ut  = xanes_analysis(e, mu, self.eref, en=30, ep=50, return_fit=False, flatten=False, return_norm=True)
             ref.append(np.interp(self.energy, e, ut))
-        self.ref0 = np.array(ref)
-        self.ref = self.ref0[:, self.edge]
+        ref = np.array(ref)
+        self.read_ref()
+        mu_lcf = (nnls(ref[:, self.edge].T, self.exper)[0] @ ref[:, self.edge])
+        print('lcf', nnls(ref[:, self.edge].T, self.exper)[0])
+        print('rf', np.sum((mu_lcf - self.exper) ** 2) / np.sum(self.exper ** 2))
         return True
 
     def read_ref(self):
@@ -165,50 +179,76 @@ class Worker(QThread):
                     e, mu = read_dat(file)
                 else:
                     e, mu = read_9809_xafs(file)
-            if first_file:
+            if self.energy.size == 0 and first_file:
                 self.energy = e
-                self.edge = np.where((self.energy < (self.eref + 50)) & (self.energy > (self.eref - 30)))[0]
-                self.emin, self.emax = self.energy[self.edge[0]], self.energy[self.edge[-1]]
-            ut = xanes_analysis(self.energy, mu, self.eref, en=30, ep=50, return_fit=True)
-            ref.append(np.interp(self.energy, e, ut))
+                self.pre_i = np.where(self.energy < (self.eref - 30))[0]
+                self.pre_i = self.pre_i if self.pre_i.size <= 20 else np.linspace(0, self.pre_i[-1], 20, dtype=int)
+                self.energy = self.energy[np.append(self.pre_i, np.where(self.energy > (self.eref - 30))[0])]
+                self.emin, self.emax = self.energy[self.energy <= (self.eref - 30)][-1], self.energy[self.energy >= (self.eref + 50)][0]
+                self.energy_divide()
+            ut, amp, pre = xanes_analysis(e, mu, self.eref, en=30, ep=50, return_fit=True, flatten=False, return_norm=True)
+            ref.append(np.interp(self.energy, e, ut+pre/amp))
         self.ref0 = np.array(ref)
-        self.ref = self.ref0[:, self.edge]
+        self.ref = self.ref0[:, self.efit]
 
     def build_model(self):
         self.read_ref()
-        # ratio_axis = self.ratio_axis[:, None, :] + np.random.randn(self.ratio_axis.shape[0], 10, self.ratio_axis.shape[1]) * 0.1
-        i1fit = np.exp(-(self.ratio_axis[:, self.std] @ self.ref0[self.std]))
-        exper0 = self.ratio_plane @ i1fit.clip(self.i1_limit, 1)
+        ref = []
+        ref_lcf = []
+        ref_folder = os.getcwd() + f'\\ref\\{self.element}'
+        for i in self.std:
+            file = ref_folder + r'/%s.dat' % self.species[i]
+            with open(file, 'r') as f:
+                if f.readline().find('9809') == -1:
+                    e, mu = read_dat(file)
+                else:
+                    e, mu = read_9809_xafs(file)
+                ut, amp, epre = xanes_analysis(e, mu, self.eref, en=30, ep=50, return_fit=True, flatten=True,
+                                             return_norm=True)
+            ref_lcf.append(np.interp(self.energy, e, ut))
+            ref.append(np.interp(self.energy, e, mu/amp))
+        ref = np.array(ref)
+        ref_lcf = np.array(ref_lcf)
+        i1fit = np.exp(-(self.ratio_axis[:, self.std] @ (ref[self.std])))
+        exper0 = self.ratio_plane @ i1fit
+
         if self.noise > 0:
             self.exper0 = add_gaussian_noise(exper0, self.noise)
         else:
             self.exper0 = exper0
+        print('rf', np.sum((exper0[self.edge] - self.exper0[[self.edge]]) ** 2) / np.sum(self.exper0[self.edge] ** 2))
+        self.exper0 = xanes_analysis(self.energy, -np.log(self.exper0), self.eref, en=30, ep=50, return_fit=False, flatten=True, return_norm=False)
         self.exper = self.exper0[self.edge]
-        print('rf', np.sum((exper0[self.edge] - self.exper) ** 2) / np.sum(exper0[self.edge] ** 2))
-        print('lcf', nnls(self.ref.T, -np.log(self.exper))[0])
+
+        lcf =  nnls(ref_lcf[:, self.edge].T, self.exper)[0]
+        print('lcf', lcf)
+        print('lcf-rf', np.sum((lcf @ ref_lcf[:, self.edge] - self.exper) ** 2) / np.sum(self.exper ** 2))
 
     def init(self, ratio_reset=True):
         if self.energy.size == 0:
             self.read_ref()
         # manually run 1 time for updating, for parameters regulation before simulation
         # parameters regulation: std. selection (self.std), fitting energy range (self.edge)
-        self.ref = self.ref0[self.std][:, self.edge]
+        self.ref = self.ref0[self.std][:, self.efit]
         if ratio_reset:
-            self.ratio = np.random.rand(self.nblock, self.std.size).clip(1e-6, 1)  / self.std.size
-        #self.ratio[:, 1] += 0.6
+            self.ratio = np.random.rand(self.nblock, self.std.size).clip(1e-6, None) / self.std.size
+            self.ratio0 = self.ratio.copy()
+            self.ratio_log = self.ratio.mean(0)
+            self.para_log.append(np.array([self.tau, self.step_size, self.mvRange, self.mvReso, self.r_factor]))
+            self.ac_log.append(0)
         self.exper = self.exper0[self.edge]
         self.exper_bottom = np.sum(self.exper ** 2)
 
-        self.i1_group = np.exp(-(self.ratio @ self.ref)).clip(self.i1_limit, 1)  # calculated ut group
-        self.fit = self.i1_group.mean(0)# calculate i1 and sum
+        self.i1_group = np.exp(-(self.ratio @ self.ref))  # calculated ut group
+        self.fit = -np.log(self.i1_group.mean(0))# calculate i1 and sum
+        plm_pre = polyfit_svd(self.epre, self.fit[self.pre_i], 1)
+        self.fit = self.fit[self.edge] - self.energy[self.edge] * plm_pre[1] - plm_pre[0]
 
         self.r_factor = np.sum((self.fit - self.exper) ** 2) / self.exper_bottom
         self.r_factor_best = self.r_factor
         self.ratio_best = self.ratio.copy()
         self.r_factor_seq = []
 
-        #self.sig_current.emit(self.r_factor)
-        #self.sig_best.emit(self.r_factor_best)
         self.plot_flag = True
         self.sig_flush.emit(0)
 
@@ -249,28 +289,37 @@ class Worker(QThread):
             walk = dat[np.char.find(head, 'walk') >= 0][0].split()
             self.mvRange = int(float(walk[0])/float(walk[1]))
             self.mvReso = int(1/float(walk[1]))
-        self.edge = np.where((self.energy > self.emin) & (self.energy < self.emax))[0]
+        self.energy_divide()
         ratio = np.loadtxt(file, dtype=float)
-        self.ratio = ratio
+        self.ratio = ratio[:, :self.std.size]
+        self.ratio0 = ratio[:, self.std.size:]
         self.nblock = self.ratio.shape[0]
 
-        self.exper0 = np.exp(-fitting[1])
+        self.exper0 = fitting[1]
         self.exper = self.exper0[self.edge]
         self.exper_bottom = np.sum(self.exper ** 2)
         self.ref0 = np.zeros((len(self.species), self.energy.size))
-        self.ref0[self.std] += fitting[3:]
-        self.ref = self.ref0[:, self.edge]
+        self.ref0[self.std] += fitting[3:3 + self.std.size]
+        self.ref = self.ref0[self.std][:,self.efit]
 
-        lcf = nnls(self.ref.T, -np.log(self.exper))[0]
-        i1_lcf = np.exp(-lcf @ self.ref)
-        rf_lcf = np.sum((i1_lcf - self.exper) ** 2) / np.sum(i1_lcf ** 2)
+        f_log = self.folder_save + '/' + self.fname + f'_log{self.suffix}.npy'
+        if os.path.exists(f_log):
+            d_log = np.load(f_log)
+            self.ac_log = d_log[:, 0].tolist()
+            self.para_log = d_log[:, 1:6].tolist()
+            self.ratio_log = d_log[:, 6:]
+        else:
+            self.ratio_log = self.ratio.mean(0)
+            self.para_log = []
+            self.ac_log = []
 
-        i1_rmc = np.exp(-(self.ratio @ self.ref[self.std])).clip(self.i1_limit, 1).mean(0)
-
+        ref_lcf = np.array(
+            [xanes_analysis(self.energy, self.ref0[_], 8979, 30, 50, return_fit=False, return_norm=True, flatten=True) for _ in
+             range(self.ref0.shape[0])])
+        lcf = nnls(ref_lcf[:, edge].T, self.exper)[0]
+        rf_lcf = np.sum((-lcf @ ref_lcf[:, edge] - self.exper) ** 2) / self.exper_bottom
         print('lcf', lcf)
         print('rf lcf', rf_lcf)
-        print('rmc', self.ratio.mean(0))
-        print('rf rmc', np.sum((i1_rmc - self.exper) ** 2) / self.exper_bottom)
 
     def lnsolve(self, x, y):
         i1fit = np.exp(-(x @ self.ref))
@@ -279,9 +328,20 @@ class Worker(QThread):
         a_pinv = vt.T @ s_inv @ u.T
         eigen = (a_pinv @ y).T.clip(1e-6, None)
         eigen[eigen > 0] /= eigen.sum()
-        return eigen, (eigen @ i1fit).clip(self.i1_limit, 1)
+        return eigen, (eigen @ i1fit)
+
+    def energy_divide(self):
+        self.edge = np.where((self.energy > self.emin) & (self.energy < self.emax))[0]
+        self.pre_i = np.where(self.energy < self.emin)[0]
+        self.efit = np.where(self.energy < self.emax)[0]
+        self.epre = self.energy[self.pre_i]
 
     def save(self):
+        i1 = np.exp(-(self.ratio @ self.ref0[self.std]))
+        fit = -np.log(i1.mean(0))
+        plm_pre = polyfit_svd(self.epre, fit[self.pre_i], 1)
+        fit = fit - self.energy * plm_pre[1] - plm_pre[0]
+        rf = np.sum((fit[self.edge] - self.exper) ** 2) / self.exper_bottom
         if not os.path.exists(self.folder_save):
             os.makedirs(self.folder_save)
         fname = self.folder_save + f'/{self.fname}'
@@ -295,54 +355,55 @@ class Worker(QThread):
         count_info = f'count: {self.step_count}\n'
         step_info = f'step size: {self.step_size}\n'
         walk_info = f'walk param (range, step): {self.mvRange / self.mvReso:.3f} {1 / self.mvReso:.3f}\n'
-        rf_info = f'best r2: {self.r_factor_best:.8e}\n'
+        rf_info = f'r2: {rf:.8e}\n'
         tau_info = f'tau: {self.tau:.1e}\n'
         ratio_info = ''
         for i in self.std:
             ratio_info += '%s ' % self.species[i]
         ratio_info = ratio_info[:-1]
-        np.savetxt(fname + r'_ratio.dat', self.ratio,
+        np.savetxt(fname + r'_ratio.dat', np.concatenate((self.ratio, self.ratio0), axis=1),
                    fmt='%.3f', header=f'{edge_info}{nblock_info}{time_info}{count_info}'
-                                      f'{step_info}{walk_info}{rf_info}{tau_info}{used_std}{ratio_info}')
-        # np.save(fname + r'_rfactor%s' % self.thread.suffix, np.asarray(self.thread.r_factor_seq))
-        # np.save(fname + r'_tau%s' % self.thread.suffix, np.asarray(self.thread.tau_seq))
+                                      f'{step_info}{walk_info}{rf_info}{tau_info}{used_std}final({ratio_info}) init({ratio_info})')
 
-        i1 = np.exp(-(self.ratio @ self.ref0[self.std])).mean(0)
-        fit = -np.log(i1.clip(self.i1_limit, 1))
-        wdata = np.vstack((self.energy, -np.log(self.exper0), fit))
+        wdata = np.vstack((self.energy, self.exper0, fit))
         for i in self.std:
             wdata = np.vstack((wdata, self.ref0[i]))
         np.savetxt(fname + r'_fitting.dat', wdata.T, fmt='%.8f',
-                   header=f'#fitting: e-mu-fit-{used_std[:-1]} [R-factor:{self.r_factor:.3e}]')
+                   header=f'#fitting: e-mu-fit-{used_std[:-1]} [R-factor:{rf:.3e}]')
+
+        if len(self.ac_log) > self.ratio_log.shape[0]:
+            self.ac_log = self.ac_log[:self.ratio_log.shape[0]]
+            self.para_log = self.para_log[:self.ratio_log.shape[0]]
+        elif len(self.ac_log) < self.ratio_log.shape[0]:
+            self.ratio_log = self.ratio_log[:len(self.ac_log)]
+        np.save(fname + r'_log.npy', np.concatenate((np.array([self.ac_log]).T, np.array(self.para_log), self.ratio_log), axis=1))
 
     def run(self):
         self.sig_statusbar.emit('Running', 0)
-        r_diff = 0
-        gamma = 1e-4 ** (1 / 10000)
-        start_t = timer()  # - self.timestamp
+        start_t = timer()
         self.start_stamp = time()
         accum_time = 0.0
         acc = 0
         tau_step = 0.1
-        i1_in_t = np.ascontiguousarray(self.exper.T)
+        ratio_log = []
         while True:
             self.step_count += 1
-            '''if self.step_count == 100000:
+            if self.step_count == 2e6:
                 self.sig_autoend.emit(0)
-                break'''
+                break
             # asynchronous update of fitting range
             if self.edge_change_flag:
-                self.edge = self.edge_temp.copy()
-                self.ref = self.ref0[self.std][:, self.edge]
-                self.i1_group = np.exp(-(self.ratio @ self.ref)).clip(self.i1_limit, 1)
+                self.energy_divide()
+                self.ref = self.ref0[self.std][:, self.efit]
+                self.i1_group = np.exp(-(self.ratio @ self.ref))
                 self.exper = self.exper0[self.edge]
                 self.exper_bottom = np.sum(self.exper ** 2)
                 self.edge_change_flag = False
-                self.fit = self.i1_group.mean(0)
+                self.fit = -np.log(self.i1_group.mean(0))
+                plm_pre = polyfit_svd(self.epre, self.fit[self.pre_i], 1)
+                self.fit = self.fit[self.edge] - self.energy[self.edge] * plm_pre[1] - plm_pre[0]
                 self.r_factor = np.sum((self.fit - self.exper) ** 2) / self.exper_bottom
                 self.r_factor_best = self.r_factor
-                # self.sig_current.emit(self.r_factor)
-                # self.sig_best.emit(self.r_factor_best)
                 self.plot_flag = True
                 self.sig_flush.emit(0)
                 self.step_count -= 1
@@ -352,10 +413,10 @@ class Worker(QThread):
             if self.step_count % 10000 == 0:
                 self.ac_rate = acc / 10000 * self.nblock
                 if self.auto_tau_flag:
-                    if self.ac_rate < 0.2:
+                    if self.ac_rate < 0.5:
                         self.tau *= (1 + tau_step)
                         self.sig_change_tau.emit(self.tau)
-                    elif self.ac_rate > 0.4:
+                    elif self.ac_rate > 1:
                         self.tau *= (1 - tau_step)
                         self.sig_change_tau.emit(self.tau)
                 acc = 0
@@ -363,41 +424,46 @@ class Worker(QThread):
             # randomly select self.step_size groups, randomly change [self.step_size, self.std_i.size] ratio
             target = np.random.permutation(self.nblock)[:self.step_size]
             ratio_temp = self.ratio.copy()
-            # moving = (1 + (2*np.random.randint(0, 2, (target.size, self.std_i.size))-1)/10)
-            # ratio_temp *= moving
             moving = np.random.randint(-self.mvRange, self.mvRange + 1, (target.size, self.std.size)) / self.mvReso
             ratio_temp[target] = (ratio_temp[target] + moving).clip(1e-6, None)  # cut from 0 after change
-            ratio_temp[ratio_temp > 10] = 1e-6
 
             # recalculate the changed group->new R2
-            self.i1_group[target] = np.exp(-(ratio_temp[target] @ self.ref)).clip(self.i1_limit, 1)
-            fit = self.i1_group.mean(0)
+            self.i1_group[target] = np.exp(-(ratio_temp[target] @ self.ref))
+            fit = -np.log(self.i1_group.mean(0))
+            plm_pre = polyfit_svd(self.epre, fit[self.pre_i], 1)
+            fit = fit[self.edge] - self.energy[self.edge] * plm_pre[1] - plm_pre[0]
 
             r_factor_new = np.sum((fit - self.exper) ** 2) / self.exper_bottom
 
             # compared new R2 with old R2
-            # r_diff += r_factor_new - self.r_factor
             result = metropolis(self.r_factor, r_factor_new, self.tau)
             accum_time = timer() - start_t
             self.timestamp = self.accum_time + accum_time
             if result:
-                # self.tau_seq.append(self.tau)
                 # if accepted, update ratio, r2, plotting
                 acc += 1
                 self.r_factor = r_factor_new
-                # self.r_factor_seq.append(r_factor_new)
                 self.ratio = ratio_temp.copy()
                 if self.r_factor < self.r_factor_best:
                     # when new R2 is the lowest R2
                     self.ratio_best = self.ratio.copy()
                     self.r_factor_best = self.r_factor
                 self.fit = fit.copy()
+                ratio_log.append(self.ratio.mean(0))
+                self.para_log.append(np.array([self.tau, self.step_size, self.mvRange, self.mvReso, self.r_factor]))
+                self.ac_log.append(self.step_count)
+                if len(ratio_log) == 1e5:
+                    self.ratio_log = np.vstack((self.ratio_log, np.array(ratio_log)))
+                    ratio_log = []
                 # replot the fitting spectrum
                 self.plot_flag = True
             else:
                 # if reject, recover the selected group
-                self.i1_group[target] = np.exp(-(self.ratio[target] @ self.ref)).clip(self.i1_limit, 1)
+                self.i1_group[target] = np.exp(-(self.ratio[target] @ self.ref))
             self.sig_flush.emit(0)
             if not self.flag:
                 break
         self.accum_time += accum_time
+        self.ratio_log = np.vstack((self.ratio_log, np.array(ratio_log)))
+        self.para_log.append(np.array([self.tau, self.step_size, self.mvRange, self.mvReso]))
+        self.ac_log.append(self.step_count)

@@ -13,7 +13,7 @@ A model $α_j^n$ contains $N$ blocks and individual compositions of components $
 
 The spectrum is calculated from model via the following equation:
 
-$$M_{cal}=\text{log} \frac{N I_0}{∑_N I_1^n }=\text{log}N-\text{log}∑_N exp{[-∑_J{α_j^n μ_j }]}, n∈N, j∈J$$
+$$M_{cal}=\text{log} \frac{N I_0}{∑_N I_1^n }=\text{log}N-\text{log}∑_N exp{[-∑_J{α_j^n μ_j t_0}]}, n∈N, j∈J$$
 
  
 ## features
